@@ -1334,6 +1334,60 @@ mod tests {
         assert!(failed.len() <= limit, "{} programs do not translate for a 64-lane host", failed.len());
     }
 
+    /// One digest over the translation of every listed program as [`larp_shader::emit::translate`]
+    /// makes it with the environment's switches (its DXIL, or why it does not translate), in
+    /// the order of the programs' hashes: two builds with equal digests translate every listed
+    /// program to the same bytes. `LARP_LIST_BENCH_AMD` set: as on an AMD card;
+    /// `LARP_LIST_BENCH_WAVE64` set: for a host whose widest waves are 64 lanes. Run alone (it
+    /// sets the host for the process).
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn listed_programs_translation_digest() {
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let amd = std::env::var_os("LARP_LIST_BENCH_AMD").is_some();
+        let wave64 = std::env::var_os("LARP_LIST_BENCH_WAVE64").is_some();
+        larp_shader::emit::set_host_amd(amd);
+        if wave64 {
+            larp_shader::emit::set_host_max_wave(64);
+        }
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let (stored, _) = ListedShaders::new(&bytes);
+        let mut programs: Vec<(u64, &[u8])> =
+            stored.0.iter().map(|(short, (_, container, _))| (*short, *container)).collect();
+        programs.sort_unstable_by_key(|(short, _)| *short);
+        let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let translated: Vec<(blake3::Hash, bool)> = std::thread::scope(|s| {
+            let workers: Vec<_> = programs
+                .chunks(programs.len().div_ceil(jobs).max(1))
+                .map(|part| {
+                    s.spawn(move || -> Vec<(blake3::Hash, bool)> {
+                        part.iter()
+                            .map(|(_, container)| match larp_shader::emit::translate(container) {
+                                Ok(shader) => (blake3::hash(&shader.dxil), true),
+                                Err(e) => (blake3::hash(e.to_string().as_bytes()), false),
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        });
+        let mut digest = blake3::Hasher::new();
+        let mut failed = 0usize;
+        for ((short, _), (hash, ok)) in programs.iter().zip(&translated) {
+            digest.update(&short.to_le_bytes());
+            digest.update(&[u8::from(*ok)]);
+            digest.update(hash.as_bytes());
+            failed += usize::from(!ok);
+        }
+        println!(
+            "translation digest: host amd={amd} wave64={wave64} programs={} do not translate={failed} digest={}",
+            programs.len(),
+            digest.finalize().to_hex()
+        );
+        assert_eq!(translated.len(), programs.len());
+    }
+
     #[test]
     fn drawn_pipeline_keys_save_deduplicate_and_reload() {
         let dir = std::env::temp_dir().join(format!(
