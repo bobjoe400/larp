@@ -3238,10 +3238,12 @@ fn create() -> windows::core::Result<Host> {
                 "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
             );
         }
-        if let Some(programs) = larp_shader::emit::kills_go_on_key() {
+        if let (Some(_), Some(programs)) =
+            (larp_shader::emit::no_live_quads_key(), larp_shader::emit::kills_go_on_key())
+        {
             tracing::info!(
                 programs,
-                "shader translation: every pixel goes on past a kill, the killed ones until the export (LARP_KILLS_GO_ON)"
+                "shader translation: of those, every pixel goes on past the kill, the killed ones until the export (LARP_KILLS_GO_ON; 0 turns it off)"
             );
         }
         if let Some(programs) = larp_shader::emit::kills_go_on_elsewhere() {
@@ -3254,7 +3256,7 @@ fn create() -> windows::core::Result<Host> {
         if !unread.is_empty() {
             tracing::warn!(
                 ?unread,
-                "LARP_KILLS_GO_ON: entries that are no 16-digit shader hash (nor all); the value takes no shader unless all is in it"
+                "LARP_KILLS_GO_ON: entries that are no 16-digit shader hash (nor all, nor 0); the value is read as unset unless all is in it"
             );
         }
         let unread = larp_shader::emit::no_live_quads_unread();
