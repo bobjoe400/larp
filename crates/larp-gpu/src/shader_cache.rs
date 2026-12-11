@@ -108,7 +108,8 @@ fn build() -> &'static [u8; 32] {
             hash.update(&[0]);
         }
         // And `LARP_KILLS_GO_ON` likewise: which of those programs have every lane go on past
-        // the kill (an AMD card's default), nothing on a host it takes no program on.
+        // the kill (an AMD card's default), nothing where it takes no program: on another
+        // host, and where `LARP_NO_LIVE_QUADS` takes none.
         if let Some(value) = larp_shader::emit::kills_go_on_key() {
             hash.update(b"LARP_KILLS_GO_ON=");
             hash.update(value.as_bytes());

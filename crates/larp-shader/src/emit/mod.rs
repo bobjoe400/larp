@@ -685,10 +685,33 @@ pub fn kills_go_on_unread() -> &'static [String] {
 
 /// `LARP_KILLS_GO_ON` as it comes out on this host, for the translation cache's key and the
 /// log, as [`no_live_quads_key`]: `all` (an AMD card's default included), a list of hashes,
-/// or nothing (`0`, or a host it is not for: [`kills_go_on_elsewhere`]), so the keys of the
+/// or nothing where it changes no translation ([`kills_go_on_key_of`]), so the keys of the
 /// hosts and runs it changes nothing for stay as they were.
 pub fn kills_go_on_key() -> Option<String> {
-    live_quads_host().then(|| kills_go_on().key(true)).flatten()
+    kills_go_on_key_of(no_live_quads(), kills_go_on(), live_quads_host())
+}
+
+/// [`kills_go_on_key`] of the two switches as read (`no_live`: `LARP_NO_LIVE_QUADS`, `asked`:
+/// `LARP_KILLS_GO_ON`) on a host (`host`: [`live_quads_host`]). The form is for programs
+/// `LARP_NO_LIVE_QUADS` takes ([`translate_built`]), so the key has nothing of the switch
+/// where it takes none of them: with `0`, on a host it is not for ([`kills_go_on_elsewhere`]),
+/// with `LARP_NO_LIVE_QUADS` taking no program (`0` there), and with a list that names none
+/// of the programs a list there names. A list is keyed as the programs of it both take.
+fn kills_go_on_key_of(no_live: &NoLiveQuads, asked: &NoLiveQuads, host: bool) -> Option<String> {
+    if !host || no_live.key(host).is_none() {
+        return None;
+    }
+    match asked {
+        NoLiveQuads::Named(named) => {
+            let both: Vec<String> = named
+                .iter()
+                .filter(|&&h| no_live.takes(host, h))
+                .map(|h| format!("{h:016x}"))
+                .collect();
+            (!both.is_empty()).then(|| both.join(","))
+        }
+        asked => asked.key(host),
+    }
 }
 
 /// `LARP_KILLS_GO_ON` as set on a host that does not take it (no AMD card under Windows):
@@ -1568,7 +1591,9 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{NoLiveQuads, kills_go_on_takes, parse_no_live_quads, read_no_live_quads};
+    use super::{
+        NoLiveQuads, kills_go_on_key_of, kills_go_on_takes, parse_no_live_quads, read_no_live_quads,
+    };
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
@@ -1598,6 +1623,40 @@ mod no_live_quads_tests {
         let (asked, _) = read_no_live_quads(Some("0xC10E7D95D8266D2A"));
         assert_eq!(asked, NoLiveQuads::Named(vec![A]));
         assert!(kills_go_on_takes(&asked, true, A) && !kills_go_on_takes(&asked, true, B));
+    }
+
+    /// `LARP_KILLS_GO_ON` picks among the programs `LARP_NO_LIVE_QUADS` takes. Where that
+    /// takes none (`LARP_NO_LIVE_QUADS=0` on an AMD host) no translation changes with it, so
+    /// the cache's key has nothing of it, unset or set: setting it there translates no shader
+    /// again. Where `LARP_NO_LIVE_QUADS` takes programs the key is the switch as read, and of
+    /// a list beside a list only the programs both take.
+    #[test]
+    fn kills_go_on_is_in_no_key_where_no_live_quads_takes_no_program() {
+        let read = |value: Option<&str>| read_no_live_quads(value).0;
+        let key = |no_live: &NoLiveQuads, value: Option<&str>, host: bool| {
+            kills_go_on_key_of(no_live, &read(value), host)
+        };
+        let off = read(Some("0"));
+        assert!(!off.takes(true, A) && !off.takes(true, B));
+        for value in [None, Some("all"), Some("0"), Some("c10e7d95d8266d2a"), Some("of")] {
+            assert_eq!(key(&off, value, true), None, "{value:?}");
+        }
+        for no_live in [None, Some("all")] {
+            let no_live = read(no_live);
+            assert_eq!(key(&no_live, None, true).as_deref(), Some("all"));
+            assert_eq!(key(&no_live, Some("all"), true).as_deref(), Some("all"));
+            assert_eq!(key(&no_live, Some("0"), true), None);
+            let list = key(&no_live, Some("c10e7d95d8266d2a,0x43FC2AF1F70920F1"), true);
+            assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
+            for value in [None, Some("all"), Some("c10e7d95d8266d2a")] {
+                assert_eq!(key(&no_live, value, false), None, "{value:?}");
+            }
+        }
+        let named = read(Some("c10e7d95d8266d2a"));
+        assert_eq!(key(&named, None, true).as_deref(), Some("all"));
+        assert_eq!(key(&named, Some("43fc2af1f70920f1"), true), None);
+        let both = key(&named, Some("43fc2af1f70920f1,c10e7d95d8266d2a"), true);
+        assert_eq!(both.as_deref(), Some("c10e7d95d8266d2a"));
     }
 
     /// `LARP_KILLS_GO_ON` is for the host `LARP_NO_LIVE_QUADS` takes programs on by default
