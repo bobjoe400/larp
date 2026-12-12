@@ -320,11 +320,156 @@ pub fn answers() -> bool {
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let scale = f64::from(f32::from_bits(taken() as u32));
+    let size = size_at(scale, width, height);
+    ANSWERED.store(pack(size, (width, height)), Relaxed);
+    size
+}
+
+/// `scale` of an output of `width` x `height`, each side to the nearest
+/// line of the title's grid ([`GRID`]) that is not past the output's.
+fn size_at(scale: f64, width: i32, height: i32) -> (i32, i32) {
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
     (side(width), side(height))
+}
+
+/// The part of the output size the title's own upscaler renders at, on both
+/// consoles (`larp_game::hooks::UpscalerMode`): 2560x1440 of 3840x2160.
+const OWN_SCALE: f64 = 2.0 / 3.0;
+
+/// What [`render_size`] last answered the title with and the output size it
+/// was asked for, 16 bits a side ([`pack`]); 0 until the title first asks.
+/// For [`stream_size`].
+static ANSWERED: AtomicU64 = AtomicU64::new(0);
+
+/// Two sizes in one word, 16 bits a side; 0 where a side does not fit.
+fn pack(render: (i32, i32), output: (i32, i32)) -> u64 {
+    [render.0, render.1, output.0, output.1]
+        .into_iter()
+        .try_fold(0u64, |word, side| Some(word << 16 | u64::from(u16::try_from(side).ok()?)))
+        .unwrap_or(0)
+}
+
+/// What the title's texture stream is given in place of the size DLSS or FSR
+/// renders at ([`stream_size`], `LARP_STREAM_SIZE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamSize {
+    /// The title's own render size ([`OWN_SCALE`] of the output): every
+    /// level of a texture at the distance the console has it at.
+    Console,
+    /// The output's size: the levels the samplers ask for at the output's
+    /// size, from further than on the console and for more texture memory.
+    Output,
+}
+
+/// The size the title's texture stream scales its distances by for a view
+/// of `width` x `height` (`apps/larp` `stream_scale`, in place of the
+/// view's own).
+///
+/// The stream's scan compares each texture's squared distance with its
+/// ranges times `(height / 2)^2 / tan^2(fov / 2)` of the view, against the
+/// same at 3840x2160: a view of fewer lines gets every level of a texture
+/// nearer to the camera. On the consoles that view is the title's own
+/// upscaler's, two thirds of the output ([`OWN_SCALE`]). On the path DLSS
+/// or FSR answers it is the render size of the settings, half of the output
+/// by default: 1088 lines for 1440 at 3840x2160, so a level that the
+/// console shows from a distance d is there from 0.76 d, while the samplers
+/// ask for the output's detail at either size (the title lowers their bias
+/// with the render size; its scan has a term for that bias, which
+/// `texture_streaming_quality` turns off at every level, the console's
+/// too). So where the view has the size DLSS or FSR renders at and the
+/// size of `rule` has more lines, the scan is given that size: the
+/// textures are the console's ([`StreamSize::Console`]), or the output's
+/// ([`StreamSize::Output`]), at every render size below it. A larger render
+/// size keeps its own, and so does every other view.
+pub fn stream_size(rule: StreamSize, width: i32, height: i32) -> (i32, i32) {
+    match TAKEN.load(Relaxed) {
+        taken if taken != NOT_TAKEN && upscaler_of(taken) != OWN => {
+            stream_size_for(ANSWERED.load(Relaxed), rule, width, height)
+        }
+        _ => (width, height),
+    }
+}
+
+/// [`stream_size`] for what [`render_size`] last answered ([`pack`]).
+fn stream_size_for(answered: u64, rule: StreamSize, width: i32, height: i32) -> (i32, i32) {
+    let side = |shift: u32| i32::from((answered >> shift) as u16);
+    let (render, output) = ((side(48), side(32)), (side(16), side(0)));
+    if answered == 0 || (width, height) != render {
+        return (width, height);
+    }
+    let size = match rule {
+        StreamSize::Console => size_at(OWN_SCALE, output.0, output.1),
+        StreamSize::Output => output,
+    };
+    if render.1 < size.1 { size } else { (width, height) }
+}
+
+#[cfg(test)]
+mod stream_size_tests {
+    use super::StreamSize::{Console, Output};
+    use super::{pack, size_at, stream_size_for};
+
+    const SERIES_X: (i32, i32) = (3840, 2160);
+    const SERIES_S: (i32, i32) = (2560, 1440);
+
+    /// What `render_size` notes for an output and a scale.
+    fn answered(scale: f64, output: (i32, i32)) -> u64 {
+        pack(size_at(scale, output.0, output.1), output)
+    }
+
+    #[test]
+    fn a_render_size_below_the_titles_own_is_scanned_as_the_titles_own() {
+        // performance, the default: 1920x1088 rendered, the console's 2560x1440 scanned.
+        assert_eq!(stream_size_for(answered(0.5, SERIES_X), Console, 1920, 1088), (2560, 1440));
+        // balanced and ultra performance.
+        assert_eq!(stream_size_for(answered(0.58, SERIES_X), Console, 2224, 1248), (2560, 1440));
+        assert_eq!(stream_size_for(answered(1.0 / 3.0, SERIES_X), Console, 1280, 720), (2560, 1440));
+        // A Series S output: 960 lines, as its own upscaler renders.
+        assert_eq!(stream_size_for(answered(0.5, SERIES_S), Console, 1280, 720), (1712, 960));
+    }
+
+    #[test]
+    fn a_render_size_at_or_over_the_titles_own_is_scanned_as_it_is() {
+        assert_eq!(stream_size_for(answered(2.0 / 3.0, SERIES_X), Console, 2560, 1440), (2560, 1440));
+        assert_eq!(stream_size_for(answered(0.77, SERIES_X), Console, 2960, 1664), (2960, 1664));
+        assert_eq!(stream_size_for(answered(1.0, SERIES_X), Console, 3840, 2160), (3840, 2160));
+    }
+
+    #[test]
+    fn a_render_size_below_the_output_is_scanned_as_the_output_where_asked() {
+        assert_eq!(stream_size_for(answered(0.5, SERIES_X), Output, 1920, 1088), SERIES_X);
+        assert_eq!(stream_size_for(answered(2.0 / 3.0, SERIES_X), Output, 2560, 1440), SERIES_X);
+        assert_eq!(stream_size_for(answered(0.77, SERIES_X), Output, 2960, 1664), SERIES_X);
+        assert_eq!(stream_size_for(answered(0.5, SERIES_S), Output, 1280, 720), SERIES_S);
+        // native: the view is the output's already.
+        assert_eq!(stream_size_for(answered(1.0, SERIES_X), Output, 3840, 2160), SERIES_X);
+    }
+
+    #[test]
+    fn only_the_view_of_the_render_size_is_changed() {
+        let performance = answered(0.5, SERIES_X);
+        for rule in [Console, Output] {
+            // The 3840x2160 reference of the title's static initialiser, the
+            // menu's view at the output size, and a view of any other size.
+            for view in [(3840, 2160), (2560, 1440), (1920, 1080), (1024, 1024), (0, 0)] {
+                assert_eq!(stream_size_for(performance, rule, view.0, view.1), view, "{rule:?} {view:?}");
+            }
+            // Before the title has asked for a render size.
+            assert_eq!(stream_size_for(0, rule, 1920, 1088), (1920, 1088));
+            assert_eq!(stream_size_for(0, rule, 0, 0), (0, 0));
+        }
+        // A size that does not fit the note is not noted.
+        assert_eq!(pack((70_000, 1088), SERIES_X), 0);
+    }
+
+    #[test]
+    fn the_note_holds_both_sizes() {
+        let word = answered(0.5, SERIES_X);
+        assert_eq!(word, 1920 << 48 | 1088 << 32 | 3840 << 16 | 2160);
+    }
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).

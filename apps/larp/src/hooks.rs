@@ -2140,6 +2140,97 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     h
 }
 
+/// The texture stream's projected scale as it was.
+static STREAM_SCALE: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether [`stream_scale`] gives the scan the output's size
+/// ([`STREAM_SIZE`] `output`) and not the title's own render size.
+static STREAM_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+/// In place of `tex_stream_projected_scale_q(fov, width, height) -> f32`:
+/// the function itself, for the size the stream is to go by in place of the
+/// view's (`larp_gpu::dlss` `stream_size`): the title's own render size, or
+/// the output's, where the view has the smaller one DLSS or FSR renders at,
+/// so that a texture's levels come in at the distances the console has them
+/// at, or the output's. Said once for each pair of sizes, with what the
+/// view's own size gives.
+extern "system" fn stream_scale(fov: f32, width: i32, height: i32) -> f32 {
+    use larp_hle::dlss::StreamSize;
+    type Original = extern "system" fn(f32, i32, i32) -> f32;
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was.
+    let original: Original = unsafe { std::mem::transmute(STREAM_SCALE.load(Ordering::Acquire)) };
+    let rule = if STREAM_OUTPUT.load(Ordering::Relaxed) { StreamSize::Output } else { StreamSize::Console };
+    let (w, h) = larp_hle::dlss::stream_size(rule, width, height);
+    let scale = original(fov, w, h);
+    if (w, h) != (width, height) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let pair = (width as u64) << 48 | (height as u64) << 32 | (w as u64) << 16 | h as u64;
+        if SAID.swap(pair, Ordering::Relaxed) != pair {
+            tracing::info!(
+                "texture stream: a view of {width}x{height} is scanned as {w}x{h}, {}: its distance scale is \
+                 {scale:.0} in place of {:.0} at a field of view of {fov:.2} ({STREAM_SIZE}=render leaves the view's)",
+                match rule {
+                    StreamSize::Console => "the title's own render size",
+                    StreamSize::Output => "the output's size",
+                },
+                original(fov, width, height)
+            );
+        }
+    }
+    scale
+}
+
+/// What the title's texture stream scales its distances by where DLSS or
+/// FSR renders at a smaller size: `console` (as unset) the title's own
+/// render size, `output` the output's size, `render` that smaller size
+/// ([`stream_scale`] is not placed).
+const STREAM_SIZE: &str = "LARP_STREAM_SIZE";
+
+/// What [`STREAM_SIZE`]'s value asks [`stream_scale`] for: `None` for
+/// `render`, the console's for no value and for one that is no word of it
+/// (warned about).
+fn stream_rule(value: Option<&std::ffi::OsStr>) -> Option<larp_hle::dlss::StreamSize> {
+    use larp_hle::dlss::StreamSize;
+    match larp_core::switch::word_in(STREAM_SIZE, value, &["console", "output", "render"]) {
+        Some("render") => None,
+        Some("output") => Some(StreamSize::Output),
+        _ => Some(StreamSize::Console),
+    }
+}
+
+/// Detours the texture stream's projected scale ([`stream_scale`]) in the
+/// image at `base`, unless [`STREAM_SIZE`] asks for the render size. Not
+/// placed, the stream goes by the render size, as the title has it.
+fn stream_scale_hook(base: usize, mode: &larp_game::hooks::UpscalerMode) {
+    use larp_hle::dlss::StreamSize;
+    let f = &mode.stream_scale;
+    let Some(rule) = stream_rule(std::env::var_os(STREAM_SIZE).as_deref()) else {
+        tracing::info!("texture stream: {STREAM_SIZE}=render: the scan goes by the size DLSS or FSR renders at");
+        return;
+    };
+    STREAM_OUTPUT.store(rule == StreamSize::Output, Ordering::Relaxed);
+    let entry = stream_scale as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &STREAM_SCALE) } {
+        Ok(()) => tracing::debug!(
+            "hook: tex_stream_projected_scale at title+{:#x} ({STREAM_SIZE}): {} where DLSS or FSR renders at a \
+             smaller one",
+            f.rva,
+            match rule {
+                StreamSize::Console => "the title's own render size",
+                StreamSize::Output => "the output's size",
+            }
+        ),
+        Err(e) => tracing::warn!(
+            "upscaler: tex_stream_projected_scale at title+{:#x} not placed: {e}; textures get their detail at the \
+             distances of the render size",
+            f.rva
+        ),
+    }
+}
+
 /// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
 /// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
 /// when no PC upscaler is active (`LARP_UPSCALER=off` or none ready).
@@ -2199,6 +2290,7 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
                 "hook: frame_upscaler_pick_mode at title+{:#x} (LARP_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
                 f.rva
             );
+            stream_scale_hook(base, mode);
             // The frame reset last: a change of the settings while the
             // title runs needs it, the start does not.
             let f = &mode.reset_sizes;
@@ -3083,7 +3175,7 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fence_reached, map_upscaler_mode, should_report_audio_change};
+    use super::{fence_reached, map_upscaler_mode, should_report_audio_change, stream_rule};
     use std::sync::atomic::AtomicBool;
 
     #[test]
@@ -3105,6 +3197,22 @@ mod tests {
 
         let already_silent = AtomicBool::new(true);
         assert!(!should_report_audio_change(&already_silent, false, true));
+    }
+
+    #[test]
+    fn stream_rule_is_the_consoles_unless_a_word_asks_for_another() {
+        use larp_hle::dlss::StreamSize;
+        let rule = |value: &str| stream_rule(Some(std::ffi::OsStr::new(value)));
+        assert_eq!(stream_rule(None), Some(StreamSize::Console));
+        for console in ["", "console", " Console ", "1", "quality"] {
+            assert_eq!(rule(console), Some(StreamSize::Console), "{console:?}");
+        }
+        for output in ["output", "OUTPUT\r\n"] {
+            assert_eq!(rule(output), Some(StreamSize::Output), "{output:?}");
+        }
+        for render in ["render", " Render "] {
+            assert_eq!(rule(render), None, "{render:?}");
+        }
     }
 
     #[test]

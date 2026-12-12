@@ -405,6 +405,16 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
+    /// `tex_stream_projected_scale_q(fov, width, height) -> f32`: the
+    /// square of half the height over the square of the tangent of half the
+    /// field of view (degrees, vertical), of a view of that size: what the
+    /// texture stream's scan scales its squared distances by, against the
+    /// same for 3840x2160 at 51.28 degrees. The field of view in xmm0,
+    /// the sizes in edx and r8d. Three callers: the scan's view setup
+    /// (with the size of the view's viewport record), the streaming tick's
+    /// `view` and `scales` ([`MipCounts`]) and the static initialiser of
+    /// the 3840x2160 one.
+    pub stream_scale: Function,
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -1808,6 +1818,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         reset_request: 0x75D_E420,
+        stream_scale: Function {
+            rva: 0x77_0D80,
+            // push rsi, rdi, rbx; sub rsp, 0x830.
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x30, 0x08, 0x00, 0x00],
+            rip_relative: &[],
+        },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
