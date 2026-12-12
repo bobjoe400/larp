@@ -43,6 +43,12 @@ struct FenceDesc {
     compare: usize,
 }
 
+/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour`. `fence::set()`
+/// wakes waiters immediately via `WakeByAddressAll`, so this ceiling only
+/// bounds recovery from an unexpected missed wake; 25 ms avoids 1 ms OS timer
+/// wakeups on every 16-35 ms GPU-bound frame.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
@@ -96,7 +102,9 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe { larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        let woken = unsafe {
+            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+        };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
@@ -811,7 +819,123 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod range_allocator_tests {
-    use super::RETAIL_BUILD;
+    use super::{ALLOCATOR_LOCK, ALLOCATOR_LOCK_OBJECT, ALLOCATOR_UNLOCK, RANGE_LOGGED, RETAIL_BUILD, SLOT_ENSURE_ORIGINAL, slot_ensure_locked};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static LOCKED: AtomicBool = AtomicBool::new(false);
+    static LOCK_TIMEOUT: AtomicBool = AtomicBool::new(false);
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    static CONTENDED: AtomicBool = AtomicBool::new(false);
+    static UNLOCKED_ENTRY: AtomicBool = AtomicBool::new(false);
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static OVERLAPS: AtomicUsize = AtomicUsize::new(0);
+    static SLOT_VALUE: AtomicUsize = AtomicUsize::new(0);
+    static LOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LOCK_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    static UNLOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    struct RestoreCallbacks {
+        original: usize,
+        lock: usize,
+        unlock: usize,
+        object: usize,
+        logged: bool,
+    }
+
+    impl Drop for RestoreCallbacks {
+        fn drop(&mut self) {
+            SLOT_ENSURE_ORIGINAL.store(self.original, Ordering::Release);
+            ALLOCATOR_LOCK.store(self.lock, Ordering::Release);
+            ALLOCATOR_UNLOCK.store(self.unlock, Ordering::Release);
+            ALLOCATOR_LOCK_OBJECT.store(self.object, Ordering::Release);
+            RANGE_LOGGED.store(self.logged, Ordering::Release);
+        }
+    }
+
+    unsafe extern "system" fn test_lock(_: usize) {
+        LOCK_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while LOCKED.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            if std::time::Instant::now() >= deadline {
+                LOCK_TIMEOUT.store(true, Ordering::Relaxed);
+                return;
+            }
+            std::thread::yield_now();
+        }
+        LOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn test_unlock(_: usize) {
+        UNLOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+        LOCKED.store(false, Ordering::Release);
+    }
+
+    unsafe extern "system" fn test_slot_ensure(_: usize, size: u32, slot: usize) -> usize {
+        if !LOCKED.load(Ordering::Acquire) {
+            UNLOCKED_ENTRY.store(true, Ordering::Relaxed);
+        }
+        if ACTIVE.fetch_add(1, Ordering::SeqCst) != 0 {
+            OVERLAPS.fetch_add(1, Ordering::SeqCst);
+        }
+        ENTERED.store(true, Ordering::Release);
+        let old = SLOT_VALUE.load(Ordering::Relaxed);
+        // Keep the first call inside the original until the second worker
+        // has reached the lock callback, so this is actual lock contention.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while old == 0 && LOCK_ATTEMPTS.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        if old == 0 && LOCK_ATTEMPTS.load(Ordering::SeqCst) >= 2 {
+            CONTENDED.store(true, Ordering::Relaxed);
+        }
+        SLOT_VALUE.store(old + size as usize, Ordering::Relaxed);
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        slot
+    }
+
+    #[test]
+    fn two_workers_updating_one_slot_enter_the_original_one_at_a_time() {
+        LOCKED.store(false, Ordering::Relaxed);
+        LOCK_TIMEOUT.store(false, Ordering::Relaxed);
+        ENTERED.store(false, Ordering::Relaxed);
+        CONTENDED.store(false, Ordering::Relaxed);
+        UNLOCKED_ENTRY.store(false, Ordering::Relaxed);
+        ACTIVE.store(0, Ordering::Relaxed);
+        OVERLAPS.store(0, Ordering::Relaxed);
+        SLOT_VALUE.store(0, Ordering::Relaxed);
+        LOCK_CALLS.store(0, Ordering::Relaxed);
+        LOCK_ATTEMPTS.store(0, Ordering::Relaxed);
+        UNLOCK_CALLS.store(0, Ordering::Relaxed);
+        let _restore = RestoreCallbacks {
+            original: SLOT_ENSURE_ORIGINAL.swap(test_slot_ensure as usize, Ordering::AcqRel),
+            lock: ALLOCATOR_LOCK.swap(test_lock as usize, Ordering::AcqRel),
+            unlock: ALLOCATOR_UNLOCK.swap(test_unlock as usize, Ordering::AcqRel),
+            object: ALLOCATOR_LOCK_OBJECT.swap(1, Ordering::AcqRel),
+            logged: RANGE_LOGGED.swap(true, Ordering::AcqRel),
+        };
+
+        let (first, second, did_enter) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| unsafe { slot_ensure_locked(1, 1, 7) });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while !ENTERED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let did_enter = ENTERED.load(Ordering::Acquire);
+            let second = did_enter.then(|| scope.spawn(|| unsafe { slot_ensure_locked(1, 1, 7) }));
+            (first.join(), second.map(|worker| worker.join()), did_enter)
+        });
+        assert!(did_enter, "first worker did not reach the original");
+        assert_eq!(first.unwrap(), 7);
+        assert_eq!(second.unwrap().unwrap(), 7);
+        assert_eq!(LOCK_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(LOCK_ATTEMPTS.load(Ordering::Relaxed), 2);
+        assert_eq!(UNLOCK_CALLS.load(Ordering::Relaxed), 2);
+        assert!(!LOCK_TIMEOUT.load(Ordering::Relaxed));
+        assert!(CONTENDED.load(Ordering::Relaxed));
+        assert!(!UNLOCKED_ENTRY.load(Ordering::Relaxed));
+        assert_eq!(OVERLAPS.load(Ordering::Relaxed), 0);
+        assert_eq!(SLOT_VALUE.load(Ordering::Relaxed), 2);
+    }
 
     fn range_allocator() -> larp_game::hooks::RangeAllocator {
         larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.range_allocator).expect("the build's entry")
@@ -1347,12 +1471,13 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client or when `LARP_CARD_TIMES=1` sums
+/// GPU time by render phase: detours the title's call of a render phase in
+/// the image at `base`, if it is a build we have it for, so the zones of
+/// the card's time are grouped by the phase whose work they are. Call
+/// before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    if !larp_hle::cardzones::on() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -2343,8 +2468,8 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
-/// rule), less the levels the texture detail asks for
-/// (`larp_hle::cardmem::texture_drop`), at least 0.
+/// rule), less the levels the texture detail or the streaming pressure asks
+/// for (`larp_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -2369,7 +2494,9 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::texture_drop())
+    // The player's texture detail, or the streaming pressure's thinning by
+    // distance where that asks for more (`larp_hle::cardmem::band_drop`).
+    band.saturating_sub(larp_hle::cardmem::band_drop(band))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -3083,7 +3210,7 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fence_reached, map_upscaler_mode, should_report_audio_change};
+    use super::{FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode, should_report_audio_change};
     use std::sync::atomic::AtomicBool;
 
     #[test]
@@ -3092,6 +3219,14 @@ mod tests {
         assert!(!fence_reached(41, 42));
         assert!(fence_reached(1, u64::MAX - 1));
         assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+    }
+
+    #[test]
+    fn fence_wait_timeout_avoids_1ms_timer_polling_and_stays_bounded() {
+        const {
+            assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
+            assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
+        }
     }
 
     #[test]

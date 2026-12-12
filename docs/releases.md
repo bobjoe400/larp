@@ -25,6 +25,19 @@ Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, ma
 
 The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **It is LarpCity's own complete package: no CNF base package or files from another fork are needed, and no game files are included** — you supply your own game folder.
 
+## Linux ZIP executable permissions
+
+When preparing Linux release assets on Windows, inspect both the **FULL** and **UPDATE** ZIPs: an UPDATE archive can also contain `linux/**/*.sh` entries. For each archive that contains at least one Linux shell script, repair and verify its ZIP metadata before uploading. The helper deliberately rejects archives with no Linux shell scripts, so skip it for archives that contain none:
+
+```sh
+python tools/release/fix_linux_zip_permissions.py path/to/linux-FULL.zip --fix
+python tools/release/fix_linux_zip_permissions.py path/to/linux-FULL.zip --check
+python tools/release/fix_linux_zip_permissions.py path/to/linux-UPDATE.zip --fix
+python tools/release/fix_linux_zip_permissions.py path/to/linux-UPDATE.zip --check
+```
+
+The repair is atomic and changes only the ZIP metadata for Linux shell scripts. The check command should pass before the asset is published. It refuses Unix symlink or special-file `.sh` entries and unsafe absolute, drive-qualified, or parent-traversal ZIP member paths without modifying the archive, and ignores directory entries ending in `.sh/`.
+
 ## Updating without recompiling shaders
 
 Extract a new FULL zip to a *new* folder, then copy `cache\`, `data\` and `game-dir.txt` from the old folder — or simply extract the **UPDATE** zip over your existing folder. Starting from an empty `cache\` forces a full shader recompile.
@@ -53,4 +66,18 @@ Re-translating is not the same as rebuilding pipelines: a pipeline is only rebui
 
 ## Verifying a download
 
-Every release lists the SHA-256 of its zips and of `bin\larp.exe` in its notes. In PowerShell: `Get-FileHash .\the-file.zip -Algorithm SHA256`.
+Release notes may list a SHA-256 for the archive, and GitHub shows a digest for each uploaded asset. Hash the downloaded archive before extracting it: the ZIP hash is not the hash of `bin\larp.exe` inside it.
+
+PowerShell:
+
+```powershell
+Get-FileHash .\the-file.zip -Algorithm SHA256
+```
+
+Linux:
+
+```bash
+sha256sum the-file.zip
+```
+
+A matching hash proves the file is byte-identical to the published asset; it does not prove the build is free of bugs or malware.

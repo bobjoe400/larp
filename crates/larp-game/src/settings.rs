@@ -391,7 +391,7 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0), c("240", 240.0)],
+        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -963,6 +963,33 @@ mod renamed_tests {
             let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(s.title_only_choice(4.0), None, "{key}");
             assert_eq!(s.title_only_choice(5.0), None, "{key}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::SETTINGS;
+
+    #[test]
+    fn every_option_has_label_and_about_messages_in_the_catalogues() {
+        // The menu reads `setting.{key}.label` / `.about` from the
+        // catalogues and falls back to the definition's English strings
+        // when a key is absent, so a missing key shows English in every
+        // locale instead of failing anywhere. The catalogue tests in
+        // `larp-core` only compare the catalogues with each other, so a
+        // key missing from all of them slips through. No test in this
+        // crate switches the display language, so `lookup` here reads
+        // the default (English) catalogue, which every other catalogue
+        // must match key for key.
+        for s in SETTINGS {
+            for suffix in ["label", "about"] {
+                let key = format!("setting.{}.{suffix}", s.key);
+                assert!(
+                    larp_core::i18n::lookup(&key).is_some(),
+                    "{key} is missing from the English catalogue"
+                );
+            }
         }
     }
 }
